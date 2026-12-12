@@ -1,3 +1,4 @@
+mod carousel;
 pub mod folio_dylib;
 pub mod html;
 mod mermaid;
@@ -511,6 +512,7 @@ pub struct Markdown {
     /// contents. All entries are retained against the parsed diagrams on each
     /// reparse, so a single map keeps that bookkeeping in one place.
     mermaid_views: HashMap<usize, MermaidViewState>,
+    carousel_active_slides: HashMap<usize, usize>,
     copied_code_blocks: HashSet<ElementId>,
     wrapped_code_blocks: HashSet<usize>,
     code_block_scroll_handles: BTreeMap<usize, ScrollHandle>,
@@ -704,9 +706,7 @@ impl Markdown {
                             .is_some_and(|fh| fh.is_focused(window));
                     (focused, md.active_source_edit_handler.clone())
                 };
-                if is_focused
-                    && let Some(on_source_edit) = on_source_edit
-                {
+                if is_focused && let Some(on_source_edit) = on_source_edit {
                     handle_editable_markdown_keystroke(
                         &event.keystroke,
                         &entity,
@@ -738,6 +738,7 @@ impl Markdown {
             mermaid_state: MermaidState::default(),
             _mermaid_theme_subscription: theme_subscription,
             mermaid_views: HashMap::default(),
+            carousel_active_slides: HashMap::default(),
             copied_code_blocks: HashSet::default(),
             wrapped_code_blocks: HashSet::default(),
             code_block_scroll_handles: BTreeMap::default(),
@@ -836,6 +837,32 @@ impl Markdown {
     pub(crate) fn toggle_mermaid_tab(&mut self, source_offset: usize) {
         let view = self.mermaid_views.entry(source_offset).or_default();
         view.showing_code = !view.showing_code;
+    }
+
+    pub(crate) fn carousel_active_slide(&self, source_offset: usize, slide_count: usize) -> usize {
+        if slide_count == 0 {
+            return 0;
+        }
+        self.carousel_active_slides
+            .get(&source_offset)
+            .copied()
+            .unwrap_or(0)
+            .min(slide_count - 1)
+    }
+
+    pub(crate) fn set_carousel_active_slide(
+        &mut self,
+        source_offset: usize,
+        index: usize,
+        slide_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if slide_count == 0 {
+            return;
+        }
+        self.carousel_active_slides
+            .insert(source_offset, index % slide_count);
+        cx.notify();
     }
 
     pub(crate) fn mermaid_zoom_level(&self, source_offset: usize) -> f32 {
@@ -1115,8 +1142,12 @@ impl Markdown {
     ) {
         self.source = source;
         let len = self.source.len();
-        let start = self.source.floor_char_boundary(selection_range.start.min(len));
-        let end = self.source.floor_char_boundary(selection_range.end.min(len));
+        let start = self
+            .source
+            .floor_char_boundary(selection_range.start.min(len));
+        let end = self
+            .source
+            .floor_char_boundary(selection_range.end.min(len));
         self.selection = Selection {
             start: start.min(end),
             end: start.max(end),
@@ -1202,7 +1233,9 @@ impl Markdown {
         }
         self.source = source;
         let len = self.source.len();
-        self.selection.start = self.source.floor_char_boundary(self.selection.start.min(len));
+        self.selection.start = self
+            .source
+            .floor_char_boundary(self.selection.start.min(len));
         self.selection.end = self.source.floor_char_boundary(self.selection.end.min(len));
         self.autoscroll_request = None;
         self.pending_autoscroll = None;
@@ -2865,10 +2898,7 @@ impl Element for MarkdownElement {
                 head -= 1;
             }
             let line_start = src[..head].rfind('\n').map(|idx| idx + 1).unwrap_or(0);
-            let line_end = src[head..]
-                .find('\n')
-                .map(|rel| head + rel)
-                .unwrap_or(len);
+            let line_end = src[head..].find('\n').map(|rel| head + rel).unwrap_or(len);
             Some(line_start..line_end)
         } else {
             None
@@ -2954,11 +2984,7 @@ impl Element for MarkdownElement {
                             if !pretty_mode || img_on_active_line {
                                 if let Some(raw_img) = parsed_markdown.source.get(range.clone()) {
                                     current_img_block_range = Some(range.clone());
-                                    builder.push_control_chars(
-                                        raw_img,
-                                        range.clone(),
-                                        muted_color,
-                                    );
+                                    builder.push_control_chars(raw_img, range.clone(), muted_color);
                                 }
                                 continue;
                             }
@@ -2982,8 +3008,7 @@ impl Element for MarkdownElement {
                                 .as_ref()
                                 .and_then(|resolve| resolve(dest_url.as_ref(), cx))
                                 .or_else(|| {
-                                    decode_data_url_image(dest_url.as_ref())
-                                        .map(ImageSource::from)
+                                    decode_data_url_image(dest_url.as_ref()).map(ImageSource::from)
                                 })
                             {
                                 current_img_block_range = Some(range.clone());
@@ -3013,11 +3038,7 @@ impl Element for MarkdownElement {
                                 && let Some(prefix_slice) =
                                     parsed_markdown.source.get(prefix_range.clone())
                             {
-                                builder.push_control_chars(
-                                    prefix_slice,
-                                    prefix_range,
-                                    muted_color,
-                                );
+                                builder.push_control_chars(prefix_slice, prefix_range, muted_color);
                             }
                         }
                         MarkdownTag::Heading { level, .. } => {
@@ -3034,8 +3055,7 @@ impl Element for MarkdownElement {
                             );
                             if let Some(raw) = parsed_markdown.source.get(range.clone()) {
                                 let trimmed = raw.trim_end_matches(['\r', '\n']);
-                                let leading_ws =
-                                    trimmed.bytes().take_while(|&b| b == b' ').count();
+                                let leading_ws = trimmed.bytes().take_while(|&b| b == b' ').count();
                                 let after_leading = if leading_ws <= 3 {
                                     &trimmed[leading_ws..]
                                 } else {
@@ -3055,8 +3075,7 @@ impl Element for MarkdownElement {
                                     if is_range_on_active_line(&active_line_range, range)
                                         || is_empty_heading
                                     {
-                                        let prefix_range =
-                                            range.start..(range.start + prefix_len);
+                                        let prefix_range = range.start..(range.start + prefix_len);
                                         if let Some(prefix_slice) =
                                             parsed_markdown.source.get(prefix_range.clone())
                                         {
@@ -3077,29 +3096,25 @@ impl Element for MarkdownElement {
                                 range,
                                 markdown_end,
                             );
-                            let bq_raw =
-                                parsed_markdown.source.get(range.clone()).unwrap_or("");
+                            let bq_raw = parsed_markdown.source.get(range.clone()).unwrap_or("");
                             let first_line_len = bq_raw.find('\n').unwrap_or(bq_raw.len());
                             let first_line_trimmed_len =
                                 bq_raw[..first_line_len].trim_end_matches('\r').len();
                             let first_line_range =
                                 range.start..(range.start + first_line_trimmed_len);
-                            let first_line =
-                                &parsed_markdown.source[first_line_range.clone()];
+                            let first_line = &parsed_markdown.source[first_line_range.clone()];
                             let prefix_len = first_line
                                 .bytes()
                                 .take_while(|&b| b == b'>' || b == b' ' || b == b'\t')
                                 .count();
                             if prefix_len > 0 && first_line[..prefix_len].contains('>') {
-                                let is_empty_bq_line = self.on_source_edit.is_some()
-                                    && prefix_len == first_line.len();
-                                let show_raw_bq_marker = is_range_on_active_line(
-                                    &active_line_range,
-                                    &first_line_range,
-                                ) || is_empty_bq_line;
+                                let is_empty_bq_line =
+                                    self.on_source_edit.is_some() && prefix_len == first_line.len();
+                                let show_raw_bq_marker =
+                                    is_range_on_active_line(&active_line_range, &first_line_range)
+                                        || is_empty_bq_line;
                                 if show_raw_bq_marker {
-                                    let prefix_range =
-                                        range.start..(range.start + prefix_len);
+                                    let prefix_range = range.start..(range.start + prefix_len);
                                     let next_is_paragraph = matches!(
                                         parsed_markdown.events.get(index + 1),
                                         Some((_, MarkdownEvent::Start(MarkdownTag::Paragraph)))
@@ -3192,9 +3207,49 @@ impl Element for MarkdownElement {
                                     svg_image,
                                     cx,
                                 );
-                                builder.push_sourced_element(metadata.content_range.clone(), svg_el);
+                                builder
+                                    .push_sourced_element(metadata.content_range.clone(), svg_el);
                                 rendered_mermaid_block = true;
                                 continue;
+                            }
+
+                            if pretty_mode
+                                && !(self.on_source_edit.is_some() && block_on_active_line)
+                                && metadata.is_fenced_closed
+                                && matches!(
+                                    kind,
+                                    CodeBlockKind::FencedLang(lang)
+                                        if lang.trim().eq_ignore_ascii_case("carousel")
+                                )
+                                && let Some(raw_carousel) =
+                                    parsed_markdown.source.get(metadata.content_range.clone())
+                            {
+                                let slides = carousel::split_carousel_slides(raw_carousel);
+                                if !slides.is_empty() {
+                                    let active_index = self
+                                        .markdown
+                                        .read(cx)
+                                        .carousel_active_slide(range.start, slides.len());
+                                    let can_edit_source = !self.style.prevent_mouse_interaction
+                                        && self.on_source_edit.is_some();
+                                    let resolver_ref = self.image_resolver.as_deref();
+                                    let carousel_el = carousel::render_carousel_card(
+                                        range.start,
+                                        metadata.content_range.start,
+                                        &slides,
+                                        active_index,
+                                        self.markdown.clone(),
+                                        can_edit_source,
+                                        resolver_ref,
+                                        cx,
+                                    );
+                                    builder.push_sourced_element(
+                                        metadata.content_range.clone(),
+                                        carousel_el,
+                                    );
+                                    rendered_mermaid_block = true;
+                                    continue;
+                                }
                             }
 
                             current_code_block_text = match &self.code_block_renderer {
@@ -3297,11 +3352,14 @@ impl Element for MarkdownElement {
                                     builder.push_div(code_block, range, markdown_end);
 
                                     if !is_indented && block_on_active_line {
-                                        let open_fence_end =
-                                            metadata.content_range.start.clamp(range.start, range.end);
+                                        let open_fence_end = metadata
+                                            .content_range
+                                            .start
+                                            .clamp(range.start, range.end);
                                         if open_fence_end > range.start
-                                            && let Some(open_slice) =
-                                                parsed_markdown.source.get(range.start..open_fence_end)
+                                            && let Some(open_slice) = parsed_markdown
+                                                .source
+                                                .get(range.start..open_fence_end)
                                         {
                                             builder.push_control_chars(
                                                 open_slice,
@@ -3378,37 +3436,33 @@ impl Element for MarkdownElement {
                             let bullet_index = builder.next_bullet_index();
                             let task_marker =
                                 task_list_marker_for_item(&parsed_markdown.events, index);
-                            let item_raw =
-                                parsed_markdown.source.get(range.clone()).unwrap_or("");
+                            let item_raw = parsed_markdown.source.get(range.clone()).unwrap_or("");
                             let first_line_len = item_raw.find('\n').unwrap_or(item_raw.len());
                             let first_line_trimmed_len =
                                 item_raw[..first_line_len].trim_end_matches('\r').len();
                             let first_line_range =
                                 range.start..(range.start + first_line_trimmed_len);
-                            let first_line =
-                                &parsed_markdown.source[first_line_range.clone()];
+                            let first_line = &parsed_markdown.source[first_line_range.clone()];
 
                             let lead_ws = first_line
                                 .bytes()
                                 .take_while(|&b| b == b' ' || b == b'\t')
                                 .count();
                             let rest = &first_line[lead_ws..];
-                            let marker_len = if matches!(
-                                rest.as_bytes().first(),
-                                Some(b'-' | b'*' | b'+')
-                            ) {
-                                1
-                            } else {
-                                let digits =
-                                    rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-                                if digits > 0
-                                    && matches!(rest.as_bytes().get(digits), Some(b'.' | b')'))
-                                {
-                                    digits + 1
+                            let marker_len =
+                                if matches!(rest.as_bytes().first(), Some(b'-' | b'*' | b'+')) {
+                                    1
                                 } else {
-                                    0
-                                }
-                            };
+                                    let digits =
+                                        rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+                                    if digits > 0
+                                        && matches!(rest.as_bytes().get(digits), Some(b'.' | b')'))
+                                    {
+                                        digits + 1
+                                    } else {
+                                        0
+                                    }
+                                };
                             let mut prefix_len = if marker_len > 0 {
                                 let post_ws = rest[marker_len..]
                                     .bytes()
@@ -3430,13 +3484,11 @@ impl Element for MarkdownElement {
                                 prefix_len = prefix_len.max(task_end_rel + after_task_ws);
                             }
 
-                            let is_empty_item_line = self.on_source_edit.is_some()
-                                && prefix_len == first_line.len();
+                            let is_empty_item_line =
+                                self.on_source_edit.is_some() && prefix_len == first_line.len();
                             let show_raw_list_marker = prefix_len > 0
-                                && (is_range_on_active_line(
-                                    &active_line_range,
-                                    &first_line_range,
-                                ) || is_empty_item_line);
+                                && (is_range_on_active_line(&active_line_range, &first_line_range)
+                                    || is_empty_item_line);
 
                             let line_height = self
                                 .style
@@ -3515,14 +3567,11 @@ impl Element for MarkdownElement {
                             if show_raw_list_marker {
                                 builder.push_div(
                                     div()
-                                        .when(
-                                            !self.style.height_is_multiple_of_line_height,
-                                            |el| {
-                                                el.mb_1()
-                                                    .gap_1()
-                                                    .line_height(self.style.paragraph_line_height)
-                                            },
-                                        )
+                                        .when(!self.style.height_is_multiple_of_line_height, |el| {
+                                            el.mb_1()
+                                                .gap_1()
+                                                .line_height(self.style.paragraph_line_height)
+                                        })
                                         .h_flex()
                                         .items_start(),
                                     &range,
@@ -3535,8 +3584,7 @@ impl Element for MarkdownElement {
                                 } else {
                                     prefix_len
                                 };
-                                let marker_range =
-                                    range.start..(range.start + marker_end_rel);
+                                let marker_range = range.start..(range.start + marker_end_rel);
                                 let is_asterisk = parsed_markdown
                                     .source
                                     .get(marker_range.clone())
@@ -3564,11 +3612,7 @@ impl Element for MarkdownElement {
                                 builder.pop_div();
                                 builder.current_source_index =
                                     builder.current_source_index.max(range.start + prefix_len);
-                                builder.push_div(
-                                    div().flex_1().w_0(),
-                                    &range,
-                                    markdown_end,
-                                );
+                                builder.push_div(div().flex_1().w_0(), &range, markdown_end);
                             } else {
                                 self.push_markdown_list_item(
                                     &mut builder,
@@ -3598,13 +3642,11 @@ impl Element for MarkdownElement {
                                 && avail_end.saturating_sub(avail_start) >= 2;
                             if on_active {
                                 let open_range = avail_start..(avail_start + 1);
-                                if let Some(slice) =
-                                    parsed_markdown.source.get(open_range.clone())
+                                if let Some(slice) = parsed_markdown.source.get(open_range.clone())
                                 {
                                     builder.push_control_chars(slice, open_range, muted_color);
                                 }
-                                emphasis_control_stack
-                                    .push(Some((avail_end - 1)..avail_end));
+                                emphasis_control_stack.push(Some((avail_end - 1)..avail_end));
                             } else {
                                 emphasis_control_stack.push(None);
                             }
@@ -3638,13 +3680,11 @@ impl Element for MarkdownElement {
                                 && avail_end.saturating_sub(avail_start) >= delim_len * 2;
                             if on_active {
                                 let open_range = avail_start..(avail_start + delim_len);
-                                if let Some(slice) =
-                                    parsed_markdown.source.get(open_range.clone())
+                                if let Some(slice) = parsed_markdown.source.get(open_range.clone())
                                 {
                                     builder.push_control_chars(slice, open_range, muted_color);
                                 }
-                                strong_control_stack
-                                    .push(Some((avail_end - delim_len)..avail_end));
+                                strong_control_stack.push(Some((avail_end - delim_len)..avail_end));
                             } else {
                                 strong_control_stack.push(None);
                             }
@@ -3679,8 +3719,7 @@ impl Element for MarkdownElement {
                                 && avail_end.saturating_sub(avail_start) >= delim_len * 2;
                             if on_active {
                                 let open_range = avail_start..(avail_start + delim_len);
-                                if let Some(slice) =
-                                    parsed_markdown.source.get(open_range.clone())
+                                if let Some(slice) = parsed_markdown.source.get(open_range.clone())
                                 {
                                     builder.push_control_chars(slice, open_range, muted_color);
                                 }
@@ -3721,14 +3760,9 @@ impl Element for MarkdownElement {
                                     if let Some(slice) =
                                         parsed_markdown.source.get(open_range.clone())
                                     {
-                                        builder.push_control_chars(
-                                            slice,
-                                            open_range,
-                                            muted_color,
-                                        );
+                                        builder.push_control_chars(slice, open_range, muted_color);
                                     }
-                                    link_control_stack
-                                        .push(Some((avail_start + rel)..avail_end));
+                                    link_control_stack.push(Some((avail_start + rel)..avail_end));
                                 } else {
                                     link_control_stack.push(None);
                                 }
@@ -4037,8 +4071,7 @@ impl Element for MarkdownElement {
                         builder.pop_text_style();
                         if let Some(Some(close_range)) = emphasis_control_stack.pop()
                             && close_range.start >= builder.current_source_index
-                            && let Some(slice) =
-                                parsed_markdown.source.get(close_range.clone())
+                            && let Some(slice) = parsed_markdown.source.get(close_range.clone())
                         {
                             builder.push_control_chars(slice, close_range, muted_color);
                         }
@@ -4047,8 +4080,7 @@ impl Element for MarkdownElement {
                         builder.pop_text_style();
                         if let Some(Some(close_range)) = strong_control_stack.pop()
                             && close_range.start >= builder.current_source_index
-                            && let Some(slice) =
-                                parsed_markdown.source.get(close_range.clone())
+                            && let Some(slice) = parsed_markdown.source.get(close_range.clone())
                         {
                             builder.push_control_chars(slice, close_range, muted_color);
                         }
@@ -4057,8 +4089,7 @@ impl Element for MarkdownElement {
                         builder.pop_text_style();
                         if let Some(Some(close_range)) = strikethrough_control_stack.pop()
                             && close_range.start >= builder.current_source_index
-                            && let Some(slice) =
-                                parsed_markdown.source.get(close_range.clone())
+                            && let Some(slice) = parsed_markdown.source.get(close_range.clone())
                         {
                             builder.push_control_chars(slice, close_range, muted_color);
                         }
@@ -4069,14 +4100,9 @@ impl Element for MarkdownElement {
                             builder.pop_text_style();
                             if let Some(Some(close_range)) = link_control_stack.pop()
                                 && close_range.start >= builder.current_source_index
-                                && let Some(slice) =
-                                    parsed_markdown.source.get(close_range.clone())
+                                && let Some(slice) = parsed_markdown.source.get(close_range.clone())
                             {
-                                builder.push_control_chars(
-                                    slice,
-                                    close_range,
-                                    muted_color,
-                                );
+                                builder.push_control_chars(slice, close_range, muted_color);
                             }
                         }
                     }
@@ -4204,12 +4230,7 @@ impl Element for MarkdownElement {
                                 muted_color,
                             );
                         }
-                        self.push_markdown_code_span(
-                            &mut builder,
-                            code,
-                            code_start..code_end,
-                            cx,
-                        );
+                        self.push_markdown_code_span(&mut builder, code, code_start..code_end, cx);
                         if html_on_active_line {
                             builder.push_control_chars(
                                 &parsed_markdown.source[code_end..range.end],
@@ -4332,11 +4353,8 @@ impl Element for MarkdownElement {
                         .font_size
                         .to_pixels(window.rem_size())
                         .into();
-                    let math_canvas = folio_dylib::build_gpui_math_canvas(
-                        latex,
-                        font_size_px,
-                        display_mode,
-                    );
+                    let math_canvas =
+                        folio_dylib::build_gpui_math_canvas(latex, font_size_px, display_mode);
                     let inner_start = (range.start + delim_len).min(range.end);
                     let inner_end = range.end.saturating_sub(delim_len).max(inner_start);
                     if !display_mode {
@@ -4378,13 +4396,11 @@ impl Element for MarkdownElement {
                         }
                     } else if on_active_line {
                         builder.push_div(
-                            div()
-                                .w_full()
-                                .my_2()
-                                .py_2()
-                                .px_3()
-                                .rounded_md()
-                                .bg(cx.theme().colors().surface_background.opacity(0.45)),
+                            div().w_full().my_2().py_2().px_3().rounded_md().bg(cx
+                                .theme()
+                                .colors()
+                                .surface_background
+                                .opacity(0.45)),
                             range,
                             markdown_end,
                         );
@@ -4597,11 +4613,9 @@ impl Element for MarkdownElement {
                     if b.size.height > px(0.) {
                         let segments = line.wrapped_line_segments();
                         if segments.len() > 1 {
-                            let probe_source = active_line_range
-                                .start
-                                .clamp(line_src_start, line_src_end);
-                            let rendered_ix =
-                                line.rendered_index_for_source_index(probe_source);
+                            let probe_source =
+                                active_line_range.start.clamp(line_src_start, line_src_end);
+                            let rendered_ix = line.rendered_index_for_source_index(probe_source);
                             let line_height = line.layout.line_height();
                             let mut matched_seg = false;
                             for seg in &segments {
@@ -4610,19 +4624,18 @@ impl Element for MarkdownElement {
                                     active_top = Some(
                                         active_top.map_or(seg.row_top, |t| t.min(seg.row_top)),
                                     );
-                                    active_bottom = Some(active_bottom.map_or(
-                                        seg.row_top + seg_h,
-                                        |bt| bt.max(seg.row_top + seg_h),
-                                    ));
+                                    active_bottom =
+                                        Some(active_bottom.map_or(seg.row_top + seg_h, |bt| {
+                                            bt.max(seg.row_top + seg_h)
+                                        }));
                                     matched_seg = true;
                                     break;
                                 }
                             }
                             if !matched_seg {
                                 active_top = Some(active_top.map_or(b.top(), |t| t.min(b.top())));
-                                active_bottom = Some(
-                                    active_bottom.map_or(b.bottom(), |bt| bt.max(b.bottom())),
-                                );
+                                active_bottom =
+                                    Some(active_bottom.map_or(b.bottom(), |bt| bt.max(b.bottom())));
                             }
                         } else {
                             active_top = Some(active_top.map_or(b.top(), |t| t.min(b.top())));
@@ -4795,7 +4808,8 @@ fn render_gpui_math_canvas_element(
                         );
                         let top_y = (*baseline_y - *font_size * 0.8).max(0.0);
                         let pos = point(origin.x + px(*origin_x), origin.y + px(top_y));
-                        let _ = shaped.paint(pos, fsize * 1.2, gpui::TextAlign::Left, None, window, cx);
+                        let _ =
+                            shaped.paint(pos, fsize * 1.2, gpui::TextAlign::Left, None, window, cx);
                     }
                     folio_dylib::GpuiMathPrimitive::RuleQuad {
                         x,
@@ -4887,13 +4901,15 @@ fn render_code_block_language_button(
         .text_xs()
         .cursor_pointer()
         .tooltip(Tooltip::text("Click to cycle code block language"))
-        .child(Label::new(label).size(LabelSize::XSmall).color(Color::Muted))
+        .child(
+            Label::new(label)
+                .size(LabelSize::XSmall)
+                .color(Color::Muted),
+        )
         .on_click(move |_event, window, cx| {
-            if let Some((fence_line_range, updated_line)) = folio_dylib::cycle_code_block_language(
-                &source,
-                block_range.clone(),
-                &current_lang,
-            ) {
+            if let Some((fence_line_range, updated_line)) =
+                folio_dylib::cycle_code_block_language(&source, block_range.clone(), &current_lang)
+            {
                 on_source_edit(fence_line_range, &updated_line, window, cx);
             }
         })
@@ -4958,8 +4974,8 @@ fn classify_inline_html_tag(
     if let Some(closing) = tag_inner.strip_prefix('/') {
         let name = closing.split_whitespace().next()?;
         return match name {
-            "code" | "kbd" | "u" | "ins" | "b" | "strong" | "i" | "em" | "s" | "del"
-            | "strike" | "mark" | "sup" | "sub" | "summary" => Some(InlineHtmlTagAction::Close),
+            "code" | "kbd" | "u" | "ins" | "b" | "strong" | "i" | "em" | "s" | "del" | "strike"
+            | "mark" | "sup" | "sub" | "summary" => Some(InlineHtmlTagAction::Close),
             "span" | "details" => Some(InlineHtmlTagAction::StructuralHide),
             _ => None,
         };
@@ -4967,10 +4983,14 @@ fn classify_inline_html_tag(
     if tag_inner.ends_with('/') {
         return None;
     }
-    let name = tag_inner.split(|c: char| c.is_whitespace() || c == '/').next()?;
+    let name = tag_inner
+        .split(|c: char| c.is_whitespace() || c == '/')
+        .next()?;
     let colors = cx.theme().colors();
     match name {
-        "code" => Some(InlineHtmlTagAction::Open(markdown_style.inline_code.clone())),
+        "code" => Some(InlineHtmlTagAction::Open(
+            markdown_style.inline_code.clone(),
+        )),
         "kbd" => {
             let mut style = markdown_style.inline_code.clone();
             style.font_weight = Some(FontWeight::MEDIUM);
@@ -5031,7 +5051,12 @@ fn parse_html_dimension_attr(val: &str) -> Option<DefiniteLength> {
 
 fn parse_inline_html_img_tag(
     tag: &str,
-) -> Option<(String, String, Option<DefiniteLength>, Option<DefiniteLength>)> {
+) -> Option<(
+    String,
+    String,
+    Option<DefiniteLength>,
+    Option<DefiniteLength>,
+)> {
     let src = folio_dylib::extract_html_attr(tag, "src")?;
     let alt = folio_dylib::extract_html_attr(tag, "alt").unwrap_or_default();
     let width =
@@ -5847,19 +5872,19 @@ impl MarkdownElementBuilder {
         source_range: Range<usize>,
         highlights: Option<&ResolvedHighlights>,
     ) {
-        let monotonic_source_start = self
-            .pending_line
-            .source_mappings
-            .last()
-            .map_or(source_range.start, |last| {
-                if source_range.start < last.source_index {
-                    folio_debug_log(format_args!(
-                        "non-monotonic source_mapping clamped: {:?} < {}",
-                        source_range, last.source_index
-                    ));
-                }
-                source_range.start.max(last.source_index)
-            });
+        let monotonic_source_start =
+            self.pending_line
+                .source_mappings
+                .last()
+                .map_or(source_range.start, |last| {
+                    if source_range.start < last.source_index {
+                        folio_debug_log(format_args!(
+                            "non-monotonic source_mapping clamped: {:?} < {}",
+                            source_range, last.source_index
+                        ));
+                    }
+                    source_range.start.max(last.source_index)
+                });
         self.pending_line.source_mappings.push(SourceMapping {
             rendered_index: self.pending_line.text.len(),
             source_index: monotonic_source_start,
@@ -5884,7 +5909,8 @@ impl MarkdownElementBuilder {
             };
             let mut offset = 0;
             for (run_range, highlight_id) in runs.iter() {
-                let start = snap_char_boundary_left(text, run_range.start.min(text.len())).max(offset);
+                let start =
+                    snap_char_boundary_left(text, run_range.start.min(text.len())).max(offset);
                 let end = snap_char_boundary_left(text, run_range.end.min(text.len())).max(start);
                 if start > offset {
                     self.pending_line
@@ -11194,7 +11220,8 @@ mod tests {
 
     #[gpui::test]
     fn test_editable_markdown_canvas_and_immediate_sync(cx: &mut TestAppContext) {
-        let markdown = cx.new(|cx| Markdown::new("# Hello\n\nInline $x^2$ math.".into(), None, None, cx));
+        let markdown =
+            cx.new(|cx| Markdown::new("# Hello\n\nInline $x^2$ math.".into(), None, None, cx));
         cx.run_until_parked();
 
         markdown.update(cx, |md, cx| {
@@ -11203,7 +11230,10 @@ mod tests {
                 13..13,
                 cx,
             );
-            assert_eq!(md.source().as_ref(), "# Hello World\n\nInline $x^2 + y^2$ math.");
+            assert_eq!(
+                md.source().as_ref(),
+                "# Hello World\n\nInline $x^2 + y^2$ math."
+            );
             assert_eq!(md.selection_range(), 13..13);
             assert_eq!(
                 md.parsed_markdown().source().as_ref(),
@@ -11342,7 +11372,9 @@ mod tests {
         // 2. Cursor inside code block: opening and closing fences are shown as extra lines
         let code_cursor = source.find("let x").unwrap();
         visual_cx.update(|_, cx| {
-            markdown.update(cx, |md, cx| md.set_selection_range(code_cursor..code_cursor, cx));
+            markdown.update(cx, |md, cx| {
+                md.set_selection_range(code_cursor..code_cursor, cx)
+            });
         });
         visual_cx.run_until_parked();
         let active_rendered = rendered_text.borrow().clone().expect("rendered");
@@ -11361,8 +11393,7 @@ mod tests {
             code_cursor
         );
         assert_eq!(
-            active_rendered.lines[1]
-                .source_index_for_rendered_index("```rust\nlet x = 1;\n".len()),
+            active_rendered.lines[1].source_index_for_rendered_index("```rust\nlet x = 1;\n".len()),
             fence_close_src
         );
 
@@ -11440,7 +11471,11 @@ mod tests {
         // Verify the empty list item line has valid cursor positions at start and end of "- "
         let empty_item_start = source.find("- \n").unwrap();
         let empty_item_end = empty_item_start + 2;
-        assert!(rendered.position_for_source_index(empty_item_start).is_some());
+        assert!(
+            rendered
+                .position_for_source_index(empty_item_start)
+                .is_some()
+        );
         assert!(rendered.position_for_source_index(empty_item_end).is_some());
         assert_eq!(
             rendered.lines[2].source_index_for_rendered_index(0),
@@ -11467,7 +11502,10 @@ mod tests {
         assert_eq!(rendered_after_bs.lines[0].layout.text(), "item 1");
         assert_eq!(rendered_after_bs.lines[1].layout.text(), "-");
         assert_eq!(rendered_after_bs.lines[2].layout.text(), "item 3");
-        assert!(rendered_after_bs.position_for_source_index(dash_pos).is_some());
+        assert!(
+            rendered_after_bs
+                .position_for_source_index(dash_pos)
+                .is_some()
+        );
     }
 }
-
